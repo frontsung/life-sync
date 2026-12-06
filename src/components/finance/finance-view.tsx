@@ -10,6 +10,8 @@ import { addTransaction, deleteTransaction, updateTransaction } from '@/app/acti
 import { useLanguage } from '@/lib/i18n-context';
 import { useAuth } from '@/lib/hooks/use-auth'; // Import useAuth
 
+import { useToast } from '@/components/ui/toast';
+
 interface FinanceViewProps {
 
   transactions: Transaction[];
@@ -31,6 +33,8 @@ export function FinanceView({ transactions, ownerUid, onDataChange }: FinanceVie
   const formRef = React.useRef<HTMLFormElement>(null);
 
   const { user } = useAuth(); // Get current user for idToken
+
+  const { addToast } = useToast();
 
   
 
@@ -128,17 +132,31 @@ export function FinanceView({ transactions, ownerUid, onDataChange }: FinanceVie
 
       formData.append('ownerUid', ownerUid);
 
+      let result: { success: boolean; message: string };
+
 
 
       if (editingId) {
 
         formData.append('id', editingId);
 
-        await updateTransaction(null, formData, idToken);
+        result = await updateTransaction(null, formData, idToken);
 
       } else {
 
-        await addTransaction(null, formData, idToken);
+        result = await addTransaction(null, formData, idToken);
+
+      }
+
+
+
+      if (!result.success) {
+
+        // Keep what the user typed so they can fix it and retry.
+
+        addToast(result.message, 'error');
+
+        return;
 
       }
 

@@ -1,67 +1,173 @@
 // src/app/friends/page.tsx
 'use client';
 
-import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
-import { useAuth } from '@/lib/hooks/use-auth';
+import * as React from 'react';
 import { Loader2 } from 'lucide-react';
-import { FriendsList } from '@/components/friends/friends-list'; // Will create this
-import { AddFriend } from '@/components/friends/add-friend';   // Will create this
-import { UserProfile } from '@/lib/types';
+import type { User } from 'firebase/auth';
+import { useAuth } from '@/lib/hooks/use-auth';
+import { useLanguage } from '@/lib/i18n-context';
+import { useToast } from '@/components/ui/toast';
+import { FriendsList } from '@/components/friends/friends-list';
+import { AddFriend } from '@/components/friends/add-friend';
+import { FriendsOverview } from '@/lib/types';
+import {
+  getFriendsOverview,
+  acceptFriendRequest,
+  rejectFriendRequest,
+  removeFriend,
+} from '@/app/actions';
+
+type Tab = 'friends' | 'requests' | 'add';
+type ActionResult = { success: boolean; message: string };
+
+const emptyOverview: FriendsOverview = { friends: [], requestsReceived: [], requestsSent: [] };
+
+async function loadOverview(user: User) {
+  const idToken = await user.getIdToken();
+  return getFriendsOverview(idToken);
+}
 
 export default function FriendsPage() {
-  const router = useRouter();
-  const { user, isLoading } = useAuth();
-  const [activeTab, setActiveTab] = useState('friends'); // 'friends' | 'add' | 'requests'
+  const { user, isLoading: isAuthLoading } = useAuth();
+  const { t } = useLanguage();
+  const { addToast } = useToast();
+  const [activeTab, setActiveTab] = React.useState<Tab>('friends');
+  const [overview, setOverview] = React.useState<FriendsOverview>(emptyOverview);
+  const [isLoading, setIsLoading] = React.useState(true);
+  const [isPending, startTransition] = React.useTransition();
 
-  useEffect(() => {
-    if (!isLoading && !user) {
-      // If not logged in, redirect to login page
-      router.push('/login');
+  React.useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    loadOverview(user)
+      .then((result) => {
+        if (cancelled) return;
+        if ('error' in result) {
+          console.error('Failed to fetch friends:', result.error);
+        } else {
+          setOverview(result);
+        }
+      })
+      .catch((error) => console.error('Failed to fetch friends:', error))
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
+
+  const fetchOverview = async () => {
+    if (!user) return;
+    try {
+      const result = await loadOverview(user);
+      if ('error' in result) {
+        addToast(result.error, 'error');
+      } else {
+        setOverview(result);
+      }
+    } catch (error) {
+      console.error('Failed to fetch friends:', error);
     }
-  }, [user, isLoading, router]);
+  };
 
-  if (isLoading || !user) {
+  const runAction = (
+    action: (uid: string, idToken: string) => Promise<ActionResult>,
+    successMessage: string,
+  ) => {
+    startTransition(async () => {
+      if (!user) return;
+      try {
+        const idToken = await user.getIdToken();
+        const result = await action(user.uid, idToken);
+        addToast(result.success ? successMessage : result.message, result.success ? 'success' : 'error');
+      } catch (error) {
+        addToast(error instanceof Error ? error.message : String(error), 'error');
+      }
+      await fetchOverview();
+    });
+  };
+
+  if (isAuthLoading || !user || isLoading) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
-        <Loader2 className="h-8 w-8 animate-spin" />
+      <div className="flex items-center justify-center h-full">
+        <Loader2 className="w-8 h-8 animate-spin text-primary" />
       </div>
     );
   }
 
-  // TODO: Fetch friends data from Firestore
-  const friends: UserProfile[] = [];
-  const friendRequests: UserProfile[] = [];
+  const tabs: { id: Tab; label: string }[] = [
+    { id: 'friends', label: `${t('myFriends')} (${overview.friends.length})` },
+    { id: 'requests', label: `${t('friendRequests')} (${overview.requestsReceived.length})` },
+    { id: 'add', label: t('addFriend') },
+  ];
 
   return (
     <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      <h1 className="text-3xl font-bold text-foreground">Friends Management</h1>
-      
-      <div className="flex space-x-4 border-b border-muted">
-        <button 
-          className={`py-2 px-4 ${activeTab === 'friends' ? 'border-b-2 border-primary text-primary' : 'text-muted-foreground'}`}
-          onClick={() => setActiveTab('friends')}
-        >
-          My Friends
-        </button>
-        <button 
-          className={`py-2 px-4 ${activeTab === 'requests' ? 'border-b-2 border-primary text-primary' : 'text-muted-foreground'}`}
-          onClick={() => setActiveTab('requests')}
-        >
-          Friend Requests ({friendRequests.length})
-        </button>
-        <button 
-          className={`py-2 px-4 ${activeTab === 'add' ? 'border-b-2 border-primary text-primary' : 'text-muted-foreground'}`}
-          onClick={() => setActiveTab('add')}
-        >
-          Add Friend
-        </button>
+      <h1 className="text-3xl font-bold text-foreground">{t('friends')}</h1>
+
+      <div className="flex space-x-4 border-b border-muted overflow-x-auto">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            className={`py-2 px-4 whitespace-nowrap ${activeTab === tab.id ? 'border-b-2 border-primary text-primary' : 'text-muted-foreground'}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
-      <div className="mt-4">
-        {activeTab === 'friends' && <FriendsList friends={friends} />}
-        {activeTab === 'requests' && <FriendsList friends={friendRequests} isRequest={true} />}
-        {activeTab === 'add' && <AddFriend />}
+      <div className="mt-4 space-y-8">
+        {activeTab === 'friends' && (
+          <FriendsList
+            profiles={overview.friends}
+            emptyMessage={t('noFriends')}
+            disabled={isPending}
+            actions={[
+              {
+                label: t('removeFriend'),
+                variant: 'destructive',
+                onClick: (friendUid) =>
+                  runAction((uid, idToken) => removeFriend(uid, friendUid, idToken), t('friendRemoved')),
+              },
+            ]}
+          />
+        )}
+
+        {activeTab === 'requests' && (
+          <FriendsList
+            profiles={overview.requestsReceived}
+            emptyMessage={t('noFriendRequests')}
+            disabled={isPending}
+            actions={[
+              {
+                label: t('accept'),
+                variant: 'default',
+                onClick: (senderUid) =>
+                  runAction((uid, idToken) => acceptFriendRequest(uid, senderUid, idToken), t('requestAccepted')),
+              },
+              {
+                label: t('reject'),
+                variant: 'outline',
+                onClick: (senderUid) =>
+                  runAction((uid, idToken) => rejectFriendRequest(uid, senderUid, idToken), t('requestRejected')),
+              },
+            ]}
+          />
+        )}
+
+        {activeTab === 'add' && (
+          <>
+            <AddFriend onSent={fetchOverview} />
+            {overview.requestsSent.length > 0 && (
+              <div className="space-y-3">
+                <h3 className="font-semibold text-foreground">{t('sentRequests')}</h3>
+                <FriendsList profiles={overview.requestsSent} emptyMessage="" actions={[]} />
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

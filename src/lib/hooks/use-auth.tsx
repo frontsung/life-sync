@@ -11,6 +11,9 @@ interface AuthState {
   user: FirebaseAuthUser | null;
   userProfile: UserProfile | null;
   isLoading: boolean;
+  // Set when Firebase says the user is signed in but the app could not finish
+  // setting up (profile or server session). The Firebase sign-in is left alone.
+  hasSignInError: boolean;
 }
 
 // The shape of the context value
@@ -25,47 +28,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user: null,
     userProfile: null,
     isLoading: true,
+    hasSignInError: false,
   });
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
-        // This is to get the token for the initial session login
-        const token = await firebaseUser.getIdToken();
-        
-        // We fetch the profile once
-        const profile = await getOrCreateUserProfile({
-          uid: firebaseUser.uid,
-          email: firebaseUser.email,
-          displayName: firebaseUser.displayName,
-          photoURL: firebaseUser.photoURL,
-        }, token);
-
-        // Log the session to the server
+        let profile: UserProfile | null = null;
+        let failure: unknown = null;
         try {
-          await fetch('/api/sessionLogin', {
+          const token = await firebaseUser.getIdToken();
+
+          const profileResult = await getOrCreateUserProfile({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            displayName: firebaseUser.displayName,
+            photoURL: firebaseUser.photoURL,
+          }, token);
+          if (profileResult && 'error' in profileResult) {
+            throw new Error(profileResult.error);
+          }
+          profile = profileResult;
+
+          // Create the server session that the route guard checks
+          const response = await fetch('/api/sessionLogin', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ idToken: token }),
           });
+          if (!response.ok) {
+            throw new Error(`Session login failed (${response.status})`);
+          }
         } catch (error) {
-          console.error("Error logging session to server:", error);
+          failure = error ?? new Error('Unknown sign-in failure');
         }
 
-        // And set all state at once
-        if (profile && 'error' in profile) {
-          console.error("Error getting user profile:", profile.error);
-          setAuthState({ user: null, userProfile: null, isLoading: false });
+        if (failure) {
+          // Do not sign out here: a guest account cannot be signed back into,
+          // so one network blip would lock the user out of their data. Report
+          // the failure and let AuthLayout offer a retry instead.
+          console.error("Sign-in could not be completed:", failure);
+          setAuthState({ user: null, userProfile: null, isLoading: false, hasSignInError: true });
         } else {
           setAuthState({
             user: firebaseUser,
-            userProfile: profile as UserProfile | null,
+            userProfile: profile,
             isLoading: false,
+            hasSignInError: false,
           });
         }
       } else {
-        // User is signed out
-        setAuthState({ user: null, userProfile: null, isLoading: false });
+        // User is signed out: drop any leftover session cookie so the route
+        // guard does not treat this browser as logged in.
+        try {
+          await fetch('/api/sessionLogout', { method: 'POST' });
+        } catch (error) {
+          console.error("Error clearing server session:", error);
+        }
+        setAuthState({ user: null, userProfile: null, isLoading: false, hasSignInError: false });
       }
     });
 

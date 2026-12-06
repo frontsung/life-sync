@@ -9,15 +9,9 @@ import {
   Transaction,
   SecretItem
 } from '@/lib/types';
-import { auth } from '@/lib/firebase';
-import { signOut } from 'firebase/auth';
 import { FieldValue } from 'firebase-admin/firestore';
-import {
-  arrayUnion,
-  arrayRemove,
-} from 'firebase/firestore';
-import { UserProfile } from '@/lib/types';
-import { adminAuth, adminDb } from '@/lib/firebase-admin'; // New import for Admin SDK
+import { UserProfile, FriendsOverview } from '@/lib/types';
+import { adminAuth, adminDb } from '@/lib/firebase-admin';
 
 interface SimpleUser {
   uid: string;
@@ -26,10 +20,23 @@ interface SimpleUser {
   photoURL: string | null;
 }
 
+// Only these fields may be shown to other users. Friend lists and pending
+// requests stay private to the profile owner.
+function toPublicProfile(profile: UserProfile): UserProfile {
+  return {
+    uid: profile.uid,
+    email: profile.email,
+    displayName: profile.displayName,
+    photoURL: profile.photoURL,
+  };
+}
+
+function normalizeEmail(email: string | null | undefined): string {
+  return (email ?? '').trim().toLowerCase();
+}
 
 // Helper to get or create user profile in Firestore after authentication
 export async function getOrCreateUserProfile(firebaseUser: SimpleUser, idToken: string): Promise<UserProfile | { error: string } | null> {
-  console.log("getOrCreateUserProfile called for user:", firebaseUser.uid);
   try {
     // 1. Verify the ID token using Firebase Admin SDK
     const decodedToken = await adminAuth.verifyIdToken(idToken);
@@ -41,31 +48,38 @@ export async function getOrCreateUserProfile(firebaseUser: SimpleUser, idToken: 
       return { error: "Authentication token mismatch." };
     }
 
-    const userRef = adminDb.collection('users').doc(authUid); // Correct Admin SDK syntax
-    const userSnap = await userRef.get(); // Use adminDb's get method
+    // The email identifies a user to others (friend search), so it must come
+    // from the verified token, never from what the client sent.
+    const verifiedEmail = normalizeEmail(decodedToken.email);
 
-    if (!userSnap.exists) { // Use .exists instead of .exists() for Admin SDK doc snapshot
-      console.log("User profile does not exist. Creating new profile.");
-      // Create new profile if it doesn't exist
+    const userRef = adminDb.collection('users').doc(authUid);
+    const userSnap = await userRef.get();
+
+    if (!userSnap.exists) {
       const newProfile: UserProfile = {
-        uid: authUid, // Use authUid
-        email: firebaseUser.email ?? '',
-        displayName: firebaseUser.displayName || 'Anonymous User',
-        photoURL: firebaseUser.photoURL || '',
+        uid: authUid,
+        email: verifiedEmail,
+        displayName: (decodedToken.name as string | undefined) || firebaseUser.displayName || 'Anonymous User',
+        photoURL: decodedToken.picture || firebaseUser.photoURL || '',
         friends: [],
         friendRequestsSent: [],
         friendRequestsReceived: [],
       };
-      await userRef.set(newProfile); // Use adminDb's set method
+      await userRef.set(newProfile);
       return newProfile;
-    } else {
-      console.log("User profile already exists.");
-      return userSnap.data() as UserProfile;
     }
+
+    const existingProfile = userSnap.data() as UserProfile;
+    if (existingProfile.email !== verifiedEmail) {
+      // Repairs profiles created before the email came from the token.
+      await userRef.update({ email: verifiedEmail });
+      existingProfile.email = verifiedEmail;
+    }
+    return existingProfile;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error creating/fetching user profile';
-    console.error("Error in getOrCreateUserProfile:", error); // Still log on server if accessible
-    return { error: errorMessage }; // Return error to client
+    console.error("Error in getOrCreateUserProfile:", error);
+    return { error: errorMessage };
   }
 }
 
@@ -91,19 +105,20 @@ export async function getUserProfile(uid: string, idToken: string): Promise<User
   }
 }
 
+async function findUsersByEmail(searchEmail: string): Promise<UserProfile[]> {
+  const email = normalizeEmail(searchEmail);
+  // Guest accounts have an empty email; never match on it.
+  if (!email) return [];
+
+  const querySnapshot = await adminDb.collection('users').where('email', '==', email).limit(5).get();
+  return querySnapshot.docs.map((doc) => doc.data() as UserProfile);
+}
+
 export async function searchUsersByEmail(searchEmail: string, idToken: string): Promise<UserProfile[] | { error: string }> {
   try {
-    const decodedToken = await adminAuth.verifyIdToken(idToken);
-    const authUid = decodedToken.uid; // Ensure authenticated user is making the request
-
-    const usersRef = adminDb.collection('users');
-    const q = usersRef.where('email', '==', searchEmail);
-    const querySnapshot = await q.get();
-    const users: UserProfile[] = [];
-    querySnapshot.forEach((doc) => {
-      users.push(doc.data() as UserProfile);
-    });
-    return users;
+    await adminAuth.verifyIdToken(idToken); // Ensure authenticated user is making the request
+    const users = await findUsersByEmail(searchEmail);
+    return users.map(toPublicProfile);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error searching users';
     console.error('Error in searchUsersByEmail:', errorMessage);
@@ -120,59 +135,49 @@ export async function sendFriendRequest(senderUid: string, receiverEmail: string
       return { success: false, message: 'Authentication mismatch: You can only send requests as yourself.' };
     }
 
-    if (senderUid === null) {
-      return { success: false, message: 'Sender UID is missing.' };
-    }
-    
-    // Pass idToken to searchUsersByEmail
-    const searchResult = await searchUsersByEmail(receiverEmail, idToken);
-    if (searchResult && 'error' in searchResult) { // Handle error from server action
-      return { success: false, message: `Error searching receiver: ${searchResult.error}` };
-    }
-    const receiverUsers = searchResult as UserProfile[]; // Cast if no error
-    
+    const receiverUsers = await findUsersByEmail(receiverEmail);
     if (receiverUsers.length === 0) {
       return { success: false, message: 'User not found.' };
     }
-    const receiverUser = receiverUsers[0]; // Assuming email is unique
+    const receiverUid = receiverUsers[0].uid;
+    const receiverLabel = receiverUsers[0].displayName || receiverUsers[0].email;
 
-    if (senderUid === receiverUser.uid) {
+    if (authUid === receiverUid) {
       return { success: false, message: 'Cannot send friend request to yourself.' };
     }
-    
-    // Check if already friends
-    // Pass idToken to getUserProfile
-    const senderProfileResult = await getUserProfile(senderUid, idToken);
-    if (senderProfileResult && 'error' in senderProfileResult) { // Handle error
-      return { success: false, message: `Error fetching sender profile: ${senderProfileResult.error}` };
-    }
-    const senderProfile = senderProfileResult as UserProfile; // Cast if no error
 
-    if (senderProfile?.friends?.includes(receiverUser.uid)) {
-      return { success: false, message: 'Already friends.' };
-    }
-    // Check if request already sent
-    if (senderProfile?.friendRequestsSent?.includes(receiverUser.uid)) {
-      return { success: false, message: 'Friend request already sent.' };
-    }
-    // Check if request already received
-    if (senderProfile?.friendRequestsReceived?.includes(receiverUser.uid)) {
-      return { success: false, message: 'User has already sent you a friend request. Please accept it.' };
-    }
+    const senderRef = adminDb.collection('users').doc(authUid);
+    const receiverRef = adminDb.collection('users').doc(receiverUid);
 
+    // Check and write in one transaction so the two profiles cannot drift apart.
+    const rejection = await adminDb.runTransaction(async (tx) => {
+      const [senderSnap, receiverSnap] = await tx.getAll(senderRef, receiverRef);
+      if (!senderSnap.exists || !receiverSnap.exists) {
+        return 'User not found.';
+      }
+      const sender = senderSnap.data() as UserProfile;
 
-    // Add to sender's sent list
-    await adminDb.collection('users').doc(senderUid).update({
-      friendRequestsSent: arrayUnion(receiverUser.uid),
+      if (sender.friends?.includes(receiverUid)) {
+        return 'Already friends.';
+      }
+      if (sender.friendRequestsSent?.includes(receiverUid)) {
+        return 'Friend request already sent.';
+      }
+      if (sender.friendRequestsReceived?.includes(receiverUid)) {
+        return 'User has already sent you a friend request. Please accept it.';
+      }
+
+      tx.update(senderRef, { friendRequestsSent: FieldValue.arrayUnion(receiverUid) });
+      tx.update(receiverRef, { friendRequestsReceived: FieldValue.arrayUnion(authUid) });
+      return null;
     });
 
-    // Add to receiver's received list
-    await adminDb.collection('users').doc(receiverUser.uid).update({
-      friendRequestsReceived: arrayUnion(senderUid),
-    });
+    if (rejection) {
+      return { success: false, message: rejection };
+    }
 
     revalidatePath('/friends');
-    return { success: true, message: `Friend request sent to ${receiverUser.displayName || receiverUser.email}.` };
+    return { success: true, message: `Friend request sent to ${receiverLabel}.` };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Failed to send friend request.';
     console.error('Error sending friend request:', errorMessage);
@@ -189,15 +194,35 @@ export async function acceptFriendRequest(accepterUid: string, senderUid: string
       return { success: false, message: 'Authentication mismatch: You can only accept requests as yourself.' };
     }
 
-    // Add each other to friends list
-    await adminDb.collection('users').doc(accepterUid).update({
-      friends: arrayUnion(senderUid),
-      friendRequestsReceived: arrayRemove(senderUid),
+    const accepterRef = adminDb.collection('users').doc(authUid);
+    const senderRef = adminDb.collection('users').doc(senderUid);
+
+    const rejection = await adminDb.runTransaction(async (tx) => {
+      const [accepterSnap, senderSnap] = await tx.getAll(accepterRef, senderRef);
+      if (!accepterSnap.exists || !senderSnap.exists) {
+        return 'User not found.';
+      }
+      const accepter = accepterSnap.data() as UserProfile;
+
+      // Without this check anyone could befriend an arbitrary UID.
+      if (!accepter.friendRequestsReceived?.includes(senderUid)) {
+        return 'No pending friend request from this user.';
+      }
+
+      tx.update(accepterRef, {
+        friends: FieldValue.arrayUnion(senderUid),
+        friendRequestsReceived: FieldValue.arrayRemove(senderUid),
+      });
+      tx.update(senderRef, {
+        friends: FieldValue.arrayUnion(authUid),
+        friendRequestsSent: FieldValue.arrayRemove(authUid),
+      });
+      return null;
     });
-    await adminDb.collection('users').doc(senderUid).update({
-      friends: arrayUnion(accepterUid),
-      friendRequestsSent: arrayRemove(accepterUid),
-    });
+
+    if (rejection) {
+      return { success: false, message: rejection };
+    }
 
     revalidatePath('/friends');
     return { success: true, message: 'Friend request accepted.' };
@@ -217,14 +242,14 @@ export async function rejectFriendRequest(rejecterUid: string, senderUid: string
       return { success: false, message: 'Authentication mismatch: You can only reject requests as yourself.' };
     }
 
-    // Remove from rejecter's received list
-    await adminDb.collection('users').doc(rejecterUid).update({
-      friendRequestsReceived: arrayRemove(senderUid),
+    const batch = adminDb.batch();
+    batch.update(adminDb.collection('users').doc(authUid), {
+      friendRequestsReceived: FieldValue.arrayRemove(senderUid),
     });
-    // Remove from sender's sent list
-    await adminDb.collection('users').doc(senderUid).update({
-      friendRequestsSent: arrayRemove(rejecterUid),
+    batch.update(adminDb.collection('users').doc(senderUid), {
+      friendRequestsSent: FieldValue.arrayRemove(authUid),
     });
+    await batch.commit();
 
     revalidatePath('/friends');
     return { success: true, message: 'Friend request rejected.' };
@@ -244,14 +269,14 @@ export async function removeFriend(userUid: string, friendToRemoveUid: string, i
       return { success: false, message: 'Authentication mismatch: You can only remove friends for yourself.' };
     }
 
-    // Remove from user's friends list
-    await adminDb.collection('users').doc(userUid).update({
-      friends: arrayRemove(friendToRemoveUid),
+    const batch = adminDb.batch();
+    batch.update(adminDb.collection('users').doc(authUid), {
+      friends: FieldValue.arrayRemove(friendToRemoveUid),
     });
-    // Remove user from friend's friends list
-    await adminDb.collection('users').doc(friendToRemoveUid).update({
-      friends: arrayRemove(userUid),
+    batch.update(adminDb.collection('users').doc(friendToRemoveUid), {
+      friends: FieldValue.arrayRemove(authUid),
     });
+    await batch.commit();
 
     revalidatePath('/friends');
     return { success: true, message: 'Friend removed.' };
@@ -259,6 +284,47 @@ export async function removeFriend(userUid: string, friendToRemoveUid: string, i
     const errorMessage = error instanceof Error ? error.message : 'Failed to remove friend.';
     console.error('Error removing friend:', errorMessage);
     return { success: false, message: errorMessage };
+  }
+}
+
+async function getPublicProfiles(uids: string[]): Promise<UserProfile[]> {
+  if (uids.length === 0) return [];
+  const refs = uids.map((uid) => adminDb.collection('users').doc(uid));
+  const snaps = await adminDb.getAll(...refs);
+  return snaps
+    .filter((snap) => snap.exists)
+    .map((snap) => toPublicProfile(snap.data() as UserProfile));
+}
+
+async function getFriendUids(uid: string): Promise<string[]> {
+  const snap = await adminDb.collection('users').doc(uid).get();
+  return (snap.data() as UserProfile | undefined)?.friends ?? [];
+}
+
+// Sharing targets come from the client, so drop anyone who is not currently a
+// friend. Otherwise a user could push items into any stranger's calendar.
+async function keepOnlyFriends(ownerUid: string, uids: string[]): Promise<string[]> {
+  if (uids.length === 0) return [];
+  const friends = new Set(await getFriendUids(ownerUid));
+  return [...new Set(uids)].filter((uid) => friends.has(uid));
+}
+
+export async function getFriendsOverview(idToken: string): Promise<FriendsOverview | { error: string }> {
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(idToken);
+    const snap = await adminDb.collection('users').doc(decodedToken.uid).get();
+    const profile = snap.data() as UserProfile | undefined;
+
+    const [friends, requestsReceived, requestsSent] = await Promise.all([
+      getPublicProfiles(profile?.friends ?? []),
+      getPublicProfiles(profile?.friendRequestsReceived ?? []),
+      getPublicProfiles(profile?.friendRequestsSent ?? []),
+    ]);
+    return { friends, requestsReceived, requestsSent };
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : 'Unknown error fetching friends';
+    console.error('Error in getFriendsOverview:', errorMessage);
+    return { error: errorMessage };
   }
 }
 
@@ -280,9 +346,20 @@ export async function getEvents(userUid: string, idToken: string): Promise<Calen
       return { error: "Authentication token mismatch." };
     }
 
-    const q = adminDb.collection('events').where('ownerUid', '==', authUid);
-    const querySnapshot = await q.get();
-    return querySnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })) as CalendarEvent[];
+    const [ownSnapshot, sharedSnapshot, friendUids] = await Promise.all([
+      adminDb.collection('events').where('ownerUid', '==', authUid).get(),
+      adminDb.collection('events').where('sharedWith', 'array-contains', authUid).get(),
+      getFriendUids(authUid),
+    ]);
+    const toEvent = (doc: FirebaseFirestore.QueryDocumentSnapshot) => ({ ...doc.data(), id: doc.id }) as CalendarEvent;
+
+    // Events shared by someone who is no longer a friend stay hidden.
+    const friends = new Set(friendUids);
+    const sharedEvents = sharedSnapshot.docs
+      .map(toEvent)
+      .filter((event) => event.ownerUid !== authUid && friends.has(event.ownerUid));
+
+    return [...ownSnapshot.docs.map(toEvent), ...sharedEvents];
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Unknown error fetching events';
     console.error("Error in getEvents:", error);
@@ -300,7 +377,7 @@ export async function addEvent(_prevState: unknown, formData: FormData, idToken:
     const date = formData.get('date') as string;
     const description = formData.get('description') as string;
     const color = formData.get('color') as CalendarEvent['color'] || 'blue';
-    const sharedWith = formData.getAll('sharedWith') as string[];
+    const sharedWith = await keepOnlyFriends(authUid, formData.getAll('sharedWith') as string[]);
 
     if (authUid !== ownerUid) {
       return { message: 'Authentication mismatch: You can only add events as yourself.', success: false };
@@ -342,7 +419,7 @@ export async function updateEvent(_prevState: unknown, formData: FormData, idTok
     const date = formData.get('date') as string;
     const description = formData.get('description') as string;
     const color = formData.get('color') as CalendarEvent['color'];
-    const sharedWith = formData.getAll('sharedWith') as string[];
+    const sharedWith = await keepOnlyFriends(authUid, formData.getAll('sharedWith') as string[]);
 
     if (authUid !== ownerUid) {
       return { message: 'Authentication mismatch: You can only update your own events.', success: false };
@@ -901,7 +978,7 @@ export async function createSecretItem(parentId: string | null, type: 'folder' |
       name,
       parentId,
       updatedAt: FieldValue.serverTimestamp(),
-      sharedWith
+      sharedWith: await keepOnlyFriends(authUid, sharedWith)
     };
 
     if (type === 'note') {
@@ -941,7 +1018,7 @@ export async function renameSecretItem(id: string, name: string, sharedWith: str
       return { message: 'Unauthorized: You do not own this secret item.', success: false };
     }
 
-    await itemRef.update({ name, sharedWith, updatedAt: FieldValue.serverTimestamp() });
+    await itemRef.update({ name, sharedWith: await keepOnlyFriends(authUid, sharedWith), updatedAt: FieldValue.serverTimestamp() });
     revalidatePath('/secret');
     return { message: 'Renamed successfully', success: true };
   } catch (error) {

@@ -20,7 +20,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { SecretItem, UserProfile } from '@/lib/types';
-import { createSecretItem, updateNoteContent, deleteSecretItem, renameSecretItem, getUserProfile, getSecretItems } from '@/app/actions';
+import { createSecretItem, updateNoteContent, deleteSecretItem, renameSecretItem, getSecretItems } from '@/app/actions';
 import { useLanguage } from '@/lib/i18n-context';
 import { Dialog } from '@/components/ui/dialog';
 import { useToast } from '@/components/ui/toast';
@@ -33,7 +33,9 @@ export function SecretView() {
 
   const [secretItems, setSecretItems] = React.useState<SecretItem[]>([]);
   const [isLoadingSecretItems, setIsLoadingSecretItems] = React.useState(true);
-  const [friendsProfiles, setFriendsProfiles] = React.useState<UserProfile[]>([]);
+  // Sharing secret items is switched off: there is no way yet for the other
+  // person to open them. Fill this from getFriendsOverview once there is.
+  const friendsProfiles: UserProfile[] = [];
   
   const [currentFolderId, setCurrentFolderId] = React.useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = React.useState<string | null>(null);
@@ -80,25 +82,6 @@ export function SecretView() {
     }
     initialFetch();
   }, [fetchItems, user, userProfile?.uid]);
-
-  React.useEffect(() => {
-    const fetchFriends = async () => {
-      if (userProfile?.friends && userProfile.friends.length > 0 && user) {
-        try {
-          const idToken = await user.getIdToken();
-          const friendPromises = userProfile.friends.map(uid => getUserProfile(uid, idToken));
-          const profiles = await Promise.all(friendPromises);
-          const validProfiles = profiles.filter(p => p && !('error' in p)) as UserProfile[];
-          setFriendsProfiles(validProfiles);
-        } catch (error) {
-          console.error("Error fetching friends profiles:", error);
-        }
-      } else {
-        setFriendsProfiles([]);
-      }
-    };
-    fetchFriends();
-  }, [userProfile, user]);
 
   const isSearching = searchQuery.length > 0;
   
@@ -514,7 +497,7 @@ export function SecretView() {
           </div>
           {friendsProfiles.length > 0 && createType === 'note' && (
             <div className="space-y-2">
-              <label className="block text-sm font-medium text-muted-foreground mb-1">Share with friends</label>
+              <label className="block text-sm font-medium text-muted-foreground mb-1">{t('shareWithFriends')}</label>
               <div className="flex flex-wrap gap-2">
                 {friendsProfiles.map(friend => (
                   <div key={friend.uid} className="flex items-center space-x-2">
@@ -564,7 +547,7 @@ export function SecretView() {
           </div>
           {friendsProfiles.length > 0 && itemToRename?.type === 'note' && (
             <div className="space-y-2">
-              <label className="block text-sm font-medium text-muted-foreground mb-1">Share with friends</label>
+              <label className="block text-sm font-medium text-muted-foreground mb-1">{t('shareWithFriends')}</label>
               <div className="flex flex-wrap gap-2">
                 {friendsProfiles.map(friend => (
                   <div key={friend.uid} className="flex items-center space-x-2">

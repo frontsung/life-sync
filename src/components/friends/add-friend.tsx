@@ -1,77 +1,62 @@
 // src/components/friends/add-friend.tsx
 'use client';
 
-import { useState } from 'react';
+import * as React from 'react';
+import { Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useAuth } from '@/lib/hooks/use-auth';
-import { searchUsersByEmail, sendFriendRequest } from '@/app/actions'; // Import actions
+import { useLanguage } from '@/lib/i18n-context';
+import { useToast } from '@/components/ui/toast';
+import { sendFriendRequest } from '@/app/actions';
 
-export function AddFriend() {
-  const [email, setEmail] = useState('');
-  const [message, setMessage] = useState('');
-  const { user, userProfile } = useAuth(); // Get userProfile for senderUid
+export function AddFriend({ onSent }: { onSent: () => void }) {
+  const [email, setEmail] = React.useState('');
+  const [isPending, startTransition] = React.useTransition();
+  const { user } = useAuth();
+  const { t } = useLanguage();
+  const { addToast } = useToast();
 
-  const handleSendFriendRequest = async () => {
-    setMessage(''); // Clear previous messages
-    if (!user || !userProfile?.uid || !email) {
-      setMessage('Please log in and enter an email address.');
-      return;
-    }
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    const target = email.trim();
+    if (!user || !target) return;
 
-    try {
-      const idToken = await user.getIdToken();
-
-      // Implement server action to send friend request
-      // This will involve searching for the user by email in Firestore
-      // and updating friendRequestsReceived for the target user
-      // and friendRequestsSent for the current user.
-
-      const searchResult = await searchUsersByEmail(email, idToken); // Call with idToken
-      if (searchResult && 'error' in searchResult) {
-        setMessage(`Error searching user: ${searchResult.error}`);
-        return;
+    startTransition(async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const result = await sendFriendRequest(user.uid, target, idToken);
+        if (result.success) {
+          addToast(t('friendRequestSent'), 'success');
+          setEmail('');
+          onSent();
+        } else {
+          // Keep the email so a typo can be corrected.
+          addToast(result.message, 'error');
+        }
+      } catch (error) {
+        addToast(error instanceof Error ? error.message : String(error), 'error');
       }
-      if (!searchResult || searchResult.length === 0) {
-        setMessage(`User with email "${email}" not found.`);
-        return;
-      }
-
-      // Assuming email is unique and we take the first result
-
-
-      // Send friend request
-      const requestResult = await sendFriendRequest(userProfile.uid, email, idToken); // Call with idToken
-      if (requestResult && !requestResult.success) {
-        setMessage(`Failed to send request: ${requestResult.message}`);
-      } else {
-        setMessage(`Friend request sent to ${email}!`);
-      }
-
-    } catch (error) {
-      console.error('Error in sending friend request:', error);
-      setMessage(`An unexpected error occurred: ${error instanceof Error ? error.message : String(error)}`);
-    }
-
-    // Clear email after sending
-    setEmail('');
+    });
   };
 
   return (
-    <div className="space-y-4 p-4 border rounded-lg bg-card shadow-sm">
-      <h3 className="font-semibold text-lg text-foreground">Send Friend Request</h3>
-      <p className="text-sm text-muted-foreground">Enter the email of the user you want to add as a friend.</p>
+    <form onSubmit={handleSubmit} className="space-y-4 p-4 border rounded-lg bg-card shadow-sm">
+      <h3 className="font-semibold text-lg text-foreground">{t('sendFriendRequest')}</h3>
+      <p className="text-sm text-muted-foreground">{t('addFriendDesc')}</p>
       <div className="flex space-x-2">
-        <Input 
-          type="email" 
-          placeholder="Friend's email" 
-          value={email} 
-          onChange={(e) => setEmail(e.target.value)} 
+        <Input
+          type="email"
+          required
+          placeholder={t('friendEmailPlaceholder')}
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
           className="flex-1"
         />
-        <Button onClick={handleSendFriendRequest}>Send Request</Button>
+        <Button type="submit" disabled={isPending}>
+          {isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : t('sendRequest')}
+        </Button>
       </div>
-      {message && <p className="text-sm text-muted-foreground">{message}</p>}
-    </div>
+    </form>
   );
 }
