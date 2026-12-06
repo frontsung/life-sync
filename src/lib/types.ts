@@ -11,6 +11,13 @@ export interface UserProfile {
   friendRequestsReceived?: string[]; // Array of UIDs
 }
 
+// Profiles here carry public fields only (see toPublicProfile in actions.ts).
+export interface FriendsOverview {
+  friends: UserProfile[];
+  requestsReceived: UserProfile[];
+  requestsSent: UserProfile[];
+}
+
 export interface CalendarEvent {
   id: string;
   ownerUid: string;

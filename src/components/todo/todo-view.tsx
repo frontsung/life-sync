@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { format } from 'date-fns';
+import { format, parseISO } from 'date-fns';
 import { Check, Trash2, Calendar as CalendarIcon, Loader2, Unlink, Edit2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -9,10 +9,12 @@ import { Todo } from '@/lib/types';
 import { addTodo, toggleTodo, deleteTodo, unlinkTodo, updateTodo, syncTodo, getTodos } from '@/app/actions';
 import { useLanguage } from '@/lib/i18n-context';
 import { useAuth } from '@/lib/hooks/use-auth';
+import { useToast } from '@/components/ui/toast';
 
 export function TodoView() {
   const { t, dateLocale } = useLanguage();
   const { userProfile, user } = useAuth();
+  const { addToast } = useToast();
   const [isPending, startTransition] = React.useTransition();
   const formRef = React.useRef<HTMLFormElement>(null);
   const [isSyncChecked, setIsSyncChecked] = React.useState(false);
@@ -53,13 +55,17 @@ export function TodoView() {
   const [syncColor, setSyncColor] = React.useState<'blue' | 'red' | 'green' | 'purple' | 'orange'>('purple');
 
   const today = format(new Date(), 'yyyy-MM-dd');
-  const todaysTodos = todos.filter(todo => todo.date === today);
+  // Everything for today, plus unfinished work from other days so that a
+  // task missed yesterday does not silently disappear.
+  const todaysTodos = todos
+    .filter(todo => todo.date === today || !todo.isCompleted)
+    .sort((a, b) => a.date.localeCompare(b.date));
 
   const handleAction = async (action: () => Promise<any>) => {
     startTransition(async () => {
       const result = await action();
       if (result && !result.success) {
-        console.error("Todo action failed:", result.message);
+        addToast(result.message, 'error');
       }
       await fetchTodos();
     });
@@ -121,7 +127,6 @@ export function TodoView() {
           action={handleFormSubmit}
           className="flex flex-col gap-4"
         >
-          <input type="hidden" name="date" value={today} />
           
           <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
              <div className="flex-1 w-full">
@@ -133,6 +138,14 @@ export function TodoView() {
                  className="w-full h-10 px-3 rounded-md border bg-transparent text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
                />
              </div>
+             <input
+               required
+               type="date"
+               name="date"
+               defaultValue={today}
+               aria-label={t('date')}
+               className="h-10 px-3 rounded-md border bg-transparent text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
+             />
           </div>
 
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -236,6 +249,15 @@ export function TodoView() {
                        )} onClick={() => handleEditStart(todo)}>
                          {todo.text}
                        </span>
+
+                       {todo.date !== today && (
+                         <span className={cn(
+                           "flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium",
+                           todo.date < today ? "bg-destructive/10 text-destructive" : "bg-secondary text-secondary-foreground"
+                         )}>
+                           {todo.date < today ? `${t('overdue')} · ` : ''}{format(parseISO(todo.date), 'MMM d', { locale: dateLocale })}
+                         </span>
+                       )}
                        
                        <button onClick={() => handleEditStart(todo)} className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-primary transition-opacity">
                           <Edit2 className="w-3 h-3" />

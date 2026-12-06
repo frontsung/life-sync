@@ -27,9 +27,15 @@ export default function DashboardPage() {
             getTodos(user.uid, idToken),
             getTransactions(user.uid, idToken)
           ]);
-          setEvents(eventData as CalendarEvent[]);
-          setTodos(todoData as Todo[]);
-          setTransactions(transactionData as Transaction[]);
+          // A failed action returns { error } instead of a list.
+          setEvents(Array.isArray(eventData) ? eventData : []);
+          setTodos(Array.isArray(todoData) ? todoData : []);
+          setTransactions(Array.isArray(transactionData) ? transactionData : []);
+          for (const result of [eventData, todoData, transactionData]) {
+            if (!Array.isArray(result)) {
+              console.error("Failed to fetch dashboard data:", result.error);
+            }
+          }
         } catch (error) {
           console.error("Failed to fetch dashboard data:", error);
         } finally {

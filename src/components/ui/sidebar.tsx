@@ -9,6 +9,7 @@ import {
   CheckSquare, 
   Wallet, 
   Lock,
+  Users,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useLanguage } from '@/lib/i18n-context';
@@ -43,6 +44,7 @@ export function Sidebar() {
     { href: '/todo', label: t('todoManagement'), icon: CheckSquare },
     { href: '/finance', label: t('financeManagement'), icon: Wallet },
     { href: '/secret', label: t('secretSpace'), icon: Lock },
+    { href: '/friends', label: t('friends'), icon: Users },
   ];
 
   const handleLogout = async () => {

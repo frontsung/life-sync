@@ -19,9 +19,10 @@ import { ChevronLeft, ChevronRight, Plus, Trash2, Check, Edit2, X, Loader2 } fro
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { CalendarEvent, UserProfile } from '@/lib/types';
-import { addEvent, deleteEvent, updateEvent, getUserProfile, getEvents } from '@/app/actions';
+import { addEvent, deleteEvent, updateEvent, getFriendsOverview, getEvents } from '@/app/actions';
 import { useLanguage } from '@/lib/i18n-context';
 import { useAuth } from '@/lib/hooks/use-auth';
+import { useToast } from '@/components/ui/toast';
 
 export function CalendarView() {
   const [currentMonth, setCurrentMonth] = React.useState(new Date());
@@ -29,6 +30,7 @@ export function CalendarView() {
   const [isPending, startTransition] = React.useTransition();
   const { t, dateLocale } = useLanguage();
   const { userProfile, user } = useAuth();
+  const { addToast } = useToast();
 
   const [events, setEvents] = React.useState<CalendarEvent[]>([]);
   const [isLoadingEvents, setIsLoadingEvents] = React.useState(true);
@@ -67,23 +69,21 @@ export function CalendarView() {
 
   React.useEffect(() => {
     const fetchFriends = async () => {
-      if (userProfile?.friends && userProfile.friends.length > 0 && user) {
-        try {
-          const idToken = await user.getIdToken();
-          const friendPromises = userProfile.friends.map(uid => getUserProfile(uid, idToken));
-          const profiles = await Promise.all(friendPromises);
-          const validProfiles = profiles.filter(p => p && !('error' in p)) as UserProfile[];
-          setFriendsProfiles(validProfiles);
-        } catch (error) {
-          console.error("Error fetching friends profiles:", error);
-          setFriendsProfiles([]);
-        }
-      } else {
+      if (!user) {
+        setFriendsProfiles([]);
+        return;
+      }
+      try {
+        const idToken = await user.getIdToken();
+        const overview = await getFriendsOverview(idToken);
+        setFriendsProfiles('error' in overview ? [] : overview.friends);
+      } catch (error) {
+        console.error("Error fetching friends profiles:", error);
         setFriendsProfiles([]);
       }
     };
     fetchFriends();
-  }, [userProfile, user]);
+  }, [user]);
 
   React.useEffect(() => {
     setFormState({ title: '', description: '', color: 'blue', sharedWith: [] });
@@ -131,7 +131,7 @@ export function CalendarView() {
       const idToken = await user.getIdToken();
       const deleteResult = await deleteEvent(eventId, userProfile.uid, idToken);
       if (deleteResult && !deleteResult.success) {
-        console.error("Failed to delete event:", deleteResult.message);
+        addToast(deleteResult.message, 'error');
       } else {
         await fetchEvents();
       }
@@ -147,16 +147,14 @@ export function CalendarView() {
       const idToken = await user.getIdToken();
       formData.append('ownerUid', userProfile.uid);
 
-      if (editingEvent) {
-        const updateResult = await updateEvent(null, formData, idToken);
-        if (updateResult && !updateResult.success) {
-          console.error("Failed to update event:", updateResult.message);
-        }
-      } else {
-        const addResult = await addEvent(null, formData, idToken);
-        if (addResult && !addResult.success) {
-          console.error("Failed to add event:", addResult.message);
-        }
+      const result = editingEvent
+        ? await updateEvent(null, formData, idToken)
+        : await addEvent(null, formData, idToken);
+
+      if (!result.success) {
+        // Keep what the user typed so they can fix it and retry.
+        addToast(result.message, 'error');
+        return;
       }
       
       setEditingEvent(null);
@@ -341,6 +339,7 @@ export function CalendarView() {
                         {event.isCompleted && <Check className="inline w-3.5 h-3.5 mr-1.5 text-green-500" />}
                         {event.title}
                       </h4>
+                      {event.ownerUid === userProfile?.uid && (
                       <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                         <button
                            onClick={() => handleEditClick(event)}
@@ -357,7 +356,13 @@ export function CalendarView() {
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
+                      )}
                     </div>
+                    {event.ownerUid !== userProfile?.uid && (
+                      <p className="text-xs text-primary">
+                        {t('sharedBy')} {friendsProfiles.find(f => f.uid === event.ownerUid)?.displayName || friendsProfiles.find(f => f.uid === event.ownerUid)?.email || ''}
+                      </p>
+                    )}
                     {event.description && (
                       <p className="text-xs text-muted-foreground line-clamp-2">{event.description}</p>
                     )}
@@ -456,7 +461,7 @@ export function CalendarView() {
 
             {friendsProfiles.length > 0 && (
               <div className="space-y-2">
-                <label className="block text-xs font-medium text-muted-foreground mb-1">Share with friends</label>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t('shareWithFriends')}</label>
                 <div className="flex flex-wrap gap-2">
                   {friendsProfiles.map(friend => (
                     <div key={friend.uid} className="flex items-center space-x-2">
